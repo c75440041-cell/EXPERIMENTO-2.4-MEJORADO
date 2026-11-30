@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.env
+state.json
+state.json.tmp
+*.csv
