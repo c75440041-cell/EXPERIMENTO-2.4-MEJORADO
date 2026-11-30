@@ -104,7 +104,8 @@ def run(args):
 
     rows, trades = [], []
     for tf in tfs:
-        for nb in breaks:
+        # momentum no usa la longitud de ruptura: repetirla duplicaba cada operacion en el CSV (y el t de analiza_csv)
+        for nb in (breaks if args.strategy == "donchian" else breaks[:1]):
             for kt in ktrails:
                 var = (f"mom{args.lookback}x{args.thr:g}_k{kt:g}" if args.strategy == "momentum" else f"n{nb}_k{kt:g}")
                 p = Params(name=args.strategy, lookback=args.lookback, thr=args.thr, n_break=nb, ema_len=args.ema,

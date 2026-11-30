@@ -134,6 +134,9 @@ def process_signal(sym, tf, sg):
             return False                       # ya hay operacion en este simbolo: se deja correr el trailing
         if trader.exited_on_or_after(sym, sg["bar_time"]):
             return False                       # cerro en esta misma vela: el backtest tampoco reabre
+        if trader.frozen():
+            log.info("Freno operativo activo: señal %s omitida", sym)
+            return False
         if trader.halted():
             log.info("Freno semanal activo: señal %s omitida", sym)
             return False
@@ -169,8 +172,36 @@ def send_status(tf):
 
 
 # ---------------------------------------------------------------- ciclo
+def wait_candle(tf, deadline=90):
+    """Espera a que BingX publique la vela cerrada de `tf`. Si no, las señales de esa vela se pierden en silencio:
+    el ciclo mira la vela anterior y la nueva nunca se evalúa."""
+    try:
+        syms = universe()
+    except Exception:  # noqa
+        return False
+    if not syms:
+        return False
+    ms = tf_ms(tf)
+    expected = (int(time.time() * 1000) // ms - 1) * ms
+    t_end = time.time() + deadline
+    while True:
+        try:
+            df = to_df(bx.klines(syms[0], tf, 3), ms)
+            if len(df) and int(df["time"].iloc[-1]) >= expected:
+                return True
+        except Exception:  # noqa
+            pass
+        if time.time() >= t_end:
+            return False
+        time.sleep(5)
+
+
 def scan_cycle(tf):
     t0 = time.time()
+    if not wait_candle(tf):
+        log.warning("[%s] BingX aún no publica la vela cerrada", tf)
+        tg.send(f"⚠️ <b>{tf}</b>: BingX aún no publica la vela cerrada tras esperar. Si se repite, revisa la API: "
+                "las señales de esa vela no se evaluarán.")
     # 1) primero el trailing de lo que ya esta abierto (con la vela que acaba de cerrar)
     trader.manage(tf)
 
@@ -202,7 +233,12 @@ def scan_cycle(tf):
             sigs.append((r["symbol"], dict(sg, bar_time=int(r["times"][sg["bar"]]))))
     sigs.sort(key=lambda x: x[1]["brk"], reverse=True)       # primero las rupturas mas fuertes
     sent = 0
-    for sym, sg in (sigs if config.DRY_RUN else sigs[:config.MAX_SIGNALS_PER_CYCLE]):
+    lim = sigs if config.DRY_RUN else sigs[:config.MAX_SIGNALS_PER_CYCLE]
+    if len(lim) < len(sigs):
+        log.warning("[%s] %d señales omitidas por MAX_SIGNALS_PER_CYCLE", tf, len(sigs) - len(lim))
+        tg.send(f"⚠️ {tf}: {len(sigs) - len(lim)} señal(es) no operadas por el límite de "
+                f"{config.MAX_SIGNALS_PER_CYCLE} por ciclo.")
+    for sym, sg in lim:
         try:
             if process_signal(sym, tf, sg):
                 sent += 1
@@ -251,6 +287,7 @@ def main():
             log.error("Faltan BINGX_API_KEY / BINGX_API_SECRET")
             sys.exit(1)
         bx.set_hedge()
+        trader.reconcile()
     tg.send(f"🤖 <b>Bot de tendencia BingX iniciado</b>\nModo: {mode}\n"
             f"Estrategia: {strat_desc()} · TF: {', '.join(config.TIMEFRAMES)} · "
             f"stop {params.k_stop:g} ATR · trailing {params.k_trail:g} ATR\n"

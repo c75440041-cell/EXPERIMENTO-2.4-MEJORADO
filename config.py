@@ -76,6 +76,11 @@ MONITOR_SECS = _i("MONITOR_SECS", 30)
 MAX_SLIPPAGE_R = _f("MAX_SLIPPAGE_R", 0.15)
 WEEKLY_LOSS_R = _f("WEEKLY_LOSS_R", 6)   # real: si las cerradas de 7 dias suman <= -N R, no se abren mas (0 = apagado)
 
+PROX_R = _f("PROX_R", 0.5)                # aviso cuando el precio queda a menos de esto (en R) del stop (0 = apagado)
+MAX_BARS = _i("MAX_BARS", 600)            # cierre a mercado tras N velas, como backtest.py (0 = sin limite)
+FREEZE_ERRORS = _i("FREEZE_ERRORS", 3)    # errores operativos en 24 h que paran las entradas
+FREEZE_HOURS = _f("FREEZE_HOURS", 12)     # duracion del freno operativo
+
 STATE_FILE = _s("STATE_FILE", "state.json")
 
 # ---- estrategia: ruptura Donchian + filtro EMA + stop/trailing por ATR

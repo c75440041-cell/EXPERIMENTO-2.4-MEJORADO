@@ -1,0 +1,1357 @@
+--- a/bot.py
++++ b/bot.py
+@@ -1,22 +1,30 @@
+ """
+-bot.py — bot SIMPLE y rapido de momentum en PAPEL para BingX (futuros USDT). Un solo archivo, solo datos publicos, sin claves.
++bot.py — momentum en PAPEL para BingX (futuros USDT). Solo datos publicos: sin claves, sin ordenes.
+ 
+-  python bot.py              # bucle: despierta en cada cierre de vela 4h, gestiona y abre operaciones en papel
+-  python bot.py --once       # un solo ciclo y sale (cron / prueba)
+-  python bot.py --report     # estadisticas de lo acumulado (n, R neto, t agrupado por semana, cuanto falta para poder juzgar)
+-
+-Regla (la unica; la menos mala del screener, NO una ventaja demostrada: en test dio R +0.02, t 0.4, y ~0 con costes x2):
+-  ENTRADA : al cierre de una vela 4h, el precio se ha movido mas de 3 ATR respecto a hace 48 velas (primer cierre que lo cumple).
+-            Subida -> LONG, bajada -> SHORT (momentum). Una operacion por moneda.
+-  STOP    : 3 ATR contra la entrada; despues trailing a 3 ATR del extremo, solo a favor. Sin objetivo fijo.
+-  COSTES  : comision 0.05 % + deslizamiento 0.03 % por lado, en R, igual que backtest.py / screener.py.
+-
+-Por defecto registra TODAS las señales (sin tope de posiciones) para juntar datos fuera de muestra lo antes posible: las
+-restricciones de cuenta (MAX_OPEN, riesgo) se simulan despues con analiza_csv.py. Cada cierre se añade a paper_trades.csv, que
+-analiza_csv.py lee directamente:   python analiza_csv.py --file paper_trades.csv
++  python bot.py              # bucle: al cierre de cada vela 4h escanea y gestiona; entre cierres vigila precios
++  python bot.py --once       # un ciclo y sale (cron / prueba)
++  python bot.py --report     # estadisticas, salidas por tipo, errores operativos
++
++Regla (la misma que strategy.py en papel; NO es una ventaja demostrada, ver README):
++  ENTRADA  al cierre de una vela 4h: |cambio en 48 velas| > 3 ATR por primera vez. Subida -> LONG, bajada -> SHORT.
++           Se registra al precio de cierre de esa vela (igual que backtest.py).
++  STOP     3 ATR contra la entrada; trailing a 3 ATR del extremo, solo a favor. Sin objetivo fijo.
++  TIEMPO   cierre al precio de cierre tras MAX_BARS velas (igual que backtest.py).
++  COSTES   comision 0.05 % + deslizamiento 0.03 % por lado, en R.
++
++Que cambia respecto a la version anterior:
++  * Señales viejas: si el bot arranca tarde no abre operaciones con el precio de una vela cerrada hace horas.
++  * Sin duplicados: cada operacion tiene trade_id; un reinicio en mitad de un cierre no repite la fila del CSV.
++  * Avisos de salida: cada 60 s mira el precio y avisa si queda a menos de PROX_R del stop o si lo cruza.
++    El registro sigue cerrando al cierre de vela, como el backtest, para que los datos sean comparables.
++  * Entrada, movimientos de stop y cierre llegan a Telegram con el nivel exacto.
++  * Los errores operativos se guardan en paper_errors.csv y se avisan (antes solo quedaban en la consola).
++  * Espera a que BingX publique la vela recien cerrada (sin esto se pierden señales en silencio).
++  * --report separa las salidas por tipo, mide cuanto se devuelve de lo ganado y cuenta los errores.
++  * No ajusta parametros con sus resultados: "aprender de los errores" aqui significa diagnosticarlos.
+ 
+-Variables opcionales: DATA_DIR (carpeta del estado y del CSV; en Railway usa un Volume, p. ej. /data), BINGX_BASE_URL,
+-TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID (avisos por ciclo).
++Variables opcionales: DATA_DIR (CSV, estado y errores; en Railway, un Volume p. ej. /data), BINGX_BASE_URL,
++TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, PROX_R (0.5), MAX_BARS (600).
+ """
+ import argparse
+ import csv
+@@ -33,29 +41,51 @@
+ import pandas as pd
+ import requests
+ 
+-# ---------------------------------------------------------------- parametros (pocos a proposito)
++# ---------------------------------------------------------------- parametros
+ TF = "4h"
+ TF_MS = 4 * 3600 * 1000
++TF_S = TF_MS // 1000
+ LOOKBACK, THR, K, ATR_N = 48, 3.0, 3.0, 14
+-WARM = 250                       # velas minimas para que ATR/ROC esten estables
+-FEE, SLIP = 0.05, 0.03           # % por lado
+-MAX_COST_R = 0.25                # no se opera si los costes ida y vuelta superan 0.25 R
++WARM = 250                                    # velas minimas para que ATR/ROC esten estables
++FEE, SLIP = 0.05, 0.03                        # % por lado
++MAX_COST_R = 0.25                             # no se abre si el coste ida y vuelta supera 0.25 R
++MAX_BARS = int(os.getenv("MAX_BARS", 600))    # como backtest.py (--max-bars); 0 = sin limite
++MAX_SIGNAL_AGE = 900                          # s: señales de velas cerradas hace mas de esto no se abren
++PROX_R = float(os.getenv("PROX_R", 0.5))      # aviso cuando el precio queda a menos de esto (en R) del stop
++WATCH_SECS = 60                               # vigilancia de precios entre cierres de vela
++CANDLE_WAIT = 90                              # s maximos esperando la vela cerrada en BingX
+ VARIANT = "mom48x3|TR3"
+-RATE = 8                         # peticiones por segundo a la API publica
+-CLOSE_DELAY = 6                  # segundos de margen tras el cierre de vela
+-CSV_COLS = ["tf", "variant", "min_score", "symbol", "dir", "score", "bar", "bar_time", "entry", "sl",
+-            "R_bruto", "R_neto", "velas", "resultado", "split_ms"]
++RATE = 8                                      # peticiones por segundo a la API publica
++CLOSE_DELAY = 6                               # s de margen tras el cierre de la vela
++COLS = ["tf", "variant", "min_score", "symbol", "dir", "score", "bar", "bar_time", "entry", "sl",
++        "R_bruto", "R_neto", "velas", "resultado", "split_ms",
++        "trade_id", "exit_kind", "exit_px", "t_close", "mfe_R", "mae_R", "strength", "atr_pct"]
++ERR_COLS = ["t", "kind", "symbol", "msg"]
+ 
+ BASE = os.getenv("BINGX_BASE_URL", "https://open-api.bingx.com").rstrip("/")
+ DATA_DIR = os.getenv("DATA_DIR", ".")
+ TG_TOKEN, TG_CHAT = os.getenv("TELEGRAM_BOT_TOKEN", ""), os.getenv("TELEGRAM_CHAT_ID", "")
+ 
+ 
++# ---------------------------------------------------------------- utilidades y avisos
++def now_s():
++    return time.time()
++
++
+ def say(msg):
+     print(f"{datetime.now(timezone.utc):%d/%m %H:%M:%S} {msg}", flush=True)
+ 
+ 
+-def notify(msg):
++_last_notice = {}
++
++
++def notify(msg, key=None, every=0):
++    """Avisa por consola y Telegram (texto plano: no se rompe con & o <). Con key/every no repite el mismo aviso."""
++    if key is not None:
++        if now_s() - _last_notice.get(key, 0) < every:
++            return
++        _last_notice[key] = now_s()
++    say(msg.replace("\n", " | "))
+     if not (TG_TOKEN and TG_CHAT):
+         return
+     try:
+@@ -65,13 +95,21 @@
+         say(f"telegram: {e}")
+ 
+ 
++def fmt(v):
++    return f"{v:.8g}" if v < 1 else f"{v:,.4f}".rstrip("0").rstrip(".")
++
++
++def arrow(d):
++    return "▲ LONG" if d == 1 else "▼ SHORT"
++
++
+ # ---------------------------------------------------------------- API publica de BingX
+ _lock, _next, _sess = threading.Lock(), [0.0], requests.Session()
+ 
+ 
+ def api(path, params=None, tries=3):
+     for k in range(tries):
+-        with _lock:                                    # limitador de ritmo compartido por todos los hilos
++        with _lock:                                   # limitador de ritmo compartido por todos los hilos
+             time.sleep(max(0.0, _next[0] - time.time()))
+             _next[0] = max(time.time(), _next[0]) + 1.0 / RATE
+         try:
+@@ -102,8 +140,18 @@
+     return syms[:n]
+ 
+ 
++def last_prices():
++    out = {}
++    for t in api("/openApi/swap/v2/quote/ticker"):
++        try:
++            out[t["symbol"]] = float(t["lastPrice"])
++        except Exception:  # noqa
++            pass
++    return out
++
++
+ def klines(sym, limit=300):
+-    """Velas CERRADAS de 4h (la que esta formandose se descarta)."""
++    """Velas CERRADAS de 4h (la que se esta formando se descarta)."""
+     p = {"symbol": sym, "interval": TF, "limit": limit}
+     try:
+         d = api("/openApi/swap/v3/quote/klines", p)
+@@ -113,10 +161,10 @@
+     for c in ("open", "high", "low", "close", "volume", "time"):
+         df[c] = pd.to_numeric(df[c])
+     df = df.drop_duplicates("time").sort_values("time").reset_index(drop=True)
+-    return df[df["time"] + TF_MS <= time.time() * 1000].reset_index(drop=True)
++    return df[df["time"] + TF_MS <= now_s() * 1000].reset_index(drop=True)
+ 
+ 
+-# ---------------------------------------------------------------- regla (misma que strategy.advance / screener.sim_trail)
++# ---------------------------------------------------------------- regla (la misma que strategy.advance)
+ def atr(h, l, c, n=ATR_N):
+     pc = c.shift(1)
+     tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+@@ -124,7 +172,7 @@
+ 
+ 
+ def signal(df):
+-    """Señal en la ULTIMA vela cerrada: primer cierre con |cambio en 48 velas| > 3 ATR. -> dict o None."""
++    """Señal en la ULTIMA vela cerrada: primer cierre que cumple |cambio en 48 velas| > 3 ATR. -> dict o None."""
+     if len(df) < WARM + 1:
+         return None
+     c = df["close"]
+@@ -136,71 +184,152 @@
+     d = 1 if (r1 > THR and not r0 > THR) else -1 if (r1 < -THR and not r0 < -THR) else 0
+     if d == 0:
+         return None
+-    return dict(dir=d, strength=abs(float(r1)), entry=float(c.iloc[-1]), atr=float(a1), bar_time=int(df["time"].iloc[-1]))
++    return dict(dir=d, strength=abs(float(r1)), entry=float(c.iloc[-1]), atr=float(a1),
++                bar_time=int(df["time"].iloc[-1]))
+ 
+ 
+ def new_trade(sg):
+     entry, risk = sg["entry"], K * sg["atr"]
+     sl = entry - sg["dir"] * risk
+     return dict(dir=sg["dir"], entry=entry, risk=risk, stop=sl, stop0=sl, ext=entry, bars=0,
+-                last_bar=sg["bar_time"], t_sig=sg["bar_time"])
++                last_bar=sg["bar_time"], t_sig=sg["bar_time"], strength=sg["strength"],
++                atr_pct=100.0 * sg["atr"] / entry, mfe=0.0, mae=0.0)
++
++
++def cost_r(entry, risk):
++    return 2.0 * (FEE + SLIP) / 100.0 * entry / risk if risk > 0 else float("inf")
++
++
++def result_r(t, px):
++    return t["dir"] * (px - t["entry"]) / t["risk"]
+ 
+ 
+ def step(t, o, h, l, a):
+-    """UNA vela cerrada posterior a la entrada. Stop vigente = el fijado al cierre anterior; con hueco se sale a la apertura.
+-    Si no toca, el stop avanza hasta extremo -/+ K ATR (solo a favor). -> precio de salida o None."""
+-    px = None
+-    if t["dir"] == 1 and l <= t["stop"]:
+-        px = min(t["stop"], o)
+-    elif t["dir"] == -1 and h >= t["stop"]:
+-        px = max(t["stop"], o)
++    """UNA vela cerrada posterior a la entrada -> (precio_salida, 'stop' | 'hueco') o (None, None).
++    El stop vigente es el fijado al cierre de la vela anterior. Con hueco se sale a la apertura.
++    La vela de salida no suma a MFE/MAE: dentro de una vela no se sabe en que orden ocurrieron los precios."""
++    d, e, risk = t["dir"], t["entry"], t["risk"]
+     t["bars"] += 1
+-    if px is None and a == a and a > 0:
+-        if t["dir"] == 1:
++    if (d == 1 and l <= t["stop"]) or (d == -1 and h >= t["stop"]):
++        px = min(t["stop"], o) if d == 1 else max(t["stop"], o)
++        gap = (d == 1 and o < t["stop"]) or (d == -1 and o > t["stop"])
++        return px, ("hueco" if gap else "stop")
++    t["mfe"] = max(t["mfe"], (h - e) / risk if d == 1 else (e - l) / risk)
++    t["mae"] = min(t["mae"], (l - e) / risk if d == 1 else (e - h) / risk)
++    if a == a and a > 0:                              # trailing: solo a favor
++        if d == 1:
+             t["ext"] = max(t["ext"], h)
+             t["stop"] = max(t["stop"], t["ext"] - K * a)
+         else:
+             t["ext"] = min(t["ext"], l)
+             t["stop"] = min(t["stop"], t["ext"] + K * a)
+-    return px
++    return None, None
+ 
+ 
+-def cost_r(entry, risk):
+-    return 2.0 * (FEE + SLIP) / 100.0 * entry / risk if risk > 0 else float("inf")
++# ---------------------------------------------------------------- registro (CSV idempotente, estado, errores)
++def migrate_csv(path):
++    """Un CSV de una version anterior se reescribe con las columnas nuevas, sin perder filas."""
++    if not os.path.exists(path) or os.path.getsize(path) == 0:
++        return
++    with open(path, newline="", encoding="utf-8") as f:
++        header = next(csv.reader(f), [])
++    if header == COLS:
++        return
++    df = pd.read_csv(path)
++    if "trade_id" not in df.columns:
++        df["trade_id"] = df["symbol"].astype(str) + "|" + df["bar_time"].astype("int64").astype(str)
++    df.reindex(columns=COLS).to_csv(path, index=False)
++    say(f"CSV migrado a las columnas nuevas: {len(df)} operaciones previas conservadas")
++
++
++def load_known(path):
++    """trade_id ya registrados: evita repetir una operacion tras un reinicio."""
++    if not os.path.exists(path) or os.path.getsize(path) == 0:
++        return set()
++    try:
++        return set(pd.read_csv(path, usecols=["trade_id"])["trade_id"].dropna().astype(str))
++    except Exception:  # noqa
++        return set()
++
++
++def append_row(path, row):
++    new = not os.path.exists(path) or os.path.getsize(path) == 0
++    with open(path, "a", newline="", encoding="utf-8") as f:
++        w = csv.DictWriter(f, fieldnames=COLS, extrasaction="ignore")
++        if new:
++            w.writeheader()
++        w.writerow(row)
++
++
++def log_error(path, kind, symbol, msg):
++    new = not os.path.exists(path) or os.path.getsize(path) == 0
++    with open(path, "a", newline="", encoding="utf-8") as f:
++        w = csv.writer(f)
++        if new:
++            w.writerow(ERR_COLS)
++        w.writerow([int(now_s()), kind, symbol, str(msg)[:300]])
++
++
++def close_trade(sym, t, px, kind, t_close, csv_path, known):
++    """Registra una operacion cerrada. Idempotente: si su trade_id ya existe, no escribe otra vez."""
++    gross = result_r(t, px)
++    net = gross - cost_r(t["entry"], t["risk"])
++    if kind == "stop":
++        kind = "stop_inicial" if t["stop"] == t["stop0"] else "trailing"
++    if kind == "tiempo":
++        res = "timeout"
++    else:
++        res = "SL" if t["stop"] == t["stop0"] else ("TRAIL+" if gross > 0 else "TRAIL-")
++    tid = f"{sym}|{t['t_sig']}"
++    if tid not in known:
++        append_row(csv_path, dict(tf=TF, variant=VARIANT, min_score=0, symbol=sym, dir=t["dir"], score=0, bar=0,
++                                  bar_time=t["t_sig"], entry=round(t["entry"], 8), sl=round(t["stop0"], 8),
++                                  R_bruto=round(gross, 3), R_neto=round(net, 3), velas=t["bars"], resultado=res,
++                                  split_ms=0, trade_id=tid, exit_kind=kind, exit_px=round(px, 8), t_close=t_close,
++                                  mfe_R=round(t["mfe"], 3), mae_R=round(t["mae"], 3),
++                                  strength=round(t["strength"], 3), atr_pct=round(t["atr_pct"], 4)))
++        known.add(tid)
++    return gross, net, res, kind
+ 
+ 
+-# ---------------------------------------------------------------- estado y registro
+ def load(path):
++    if not os.path.exists(path):
++        return {"open": {}, "done": []}
+     try:
+         with open(path, encoding="utf-8") as f:
+-            return json.load(f)
+-    except Exception:  # noqa
++            st = json.load(f)
++        st.setdefault("open", {})
++        st.setdefault("done", [])
++        return st
++    except Exception as e:  # noqa
++        bad = path + ".corrupto"
++        os.replace(path, bad)
++        notify(f"⚠️ El estado {path} no se puede leer ({e}). Lo guardo en {bad} y empiezo vacío: "
++               "si había operaciones abiertas, revísalas en el registro.")
+         return {"open": {}, "done": []}
+ 
+ 
+ def save(path, st):
+     st["done"] = st["done"][-5000:]
+-    with open(path + ".tmp", "w", encoding="utf-8") as f:
++    tmp = path + ".tmp"
++    with open(tmp, "w", encoding="utf-8") as f:
+         json.dump(st, f)
+-    os.replace(path + ".tmp", path)
++    os.replace(tmp, path)
+ 
+ 
+-def log_trade(csv_path, sym, t, px):
+-    gross = t["dir"] * (px - t["entry"]) / t["risk"]
+-    net = gross - cost_r(t["entry"], t["risk"])
+-    new = not os.path.exists(csv_path)
+-    with open(csv_path, "a", newline="", encoding="utf-8") as f:
+-        w = csv.writer(f)
+-        if new:
+-            w.writerow(CSV_COLS)
+-        w.writerow([TF, VARIANT, 0, sym, t["dir"], 0, 0, t["t_sig"], round(t["entry"], 8), round(t["stop0"], 8),
+-                    round(gross, 3), round(net, 3), t["bars"], "TRAIL", 0])       # split_ms=0: todo es fuera de muestra
+-    return net
++def entry_msg(sym, t):
++    when = datetime.fromtimestamp((t["t_sig"] + TF_MS) / 1000, tz=timezone.utc)
++    return (f"{'🟢' if t['dir'] == 1 else '🔴'} ENTRADA {arrow(t['dir'])} {sym} · {TF} · precio {fmt(t['entry'])} "
++            f"(cierre {when:%d/%m %H:%M} UTC)\n"
++            f"🛑 Stop inicial {fmt(t['stop0'])} ({K:g} ATR · riesgo {100 * t['risk'] / t['entry']:.2f}%)\n"
++            f"🔁 Trailing {K:g} ATR desde el {'máximo' if t['dir'] == 1 else 'mínimo'}, sin objetivo fijo\n"
++            f"Fuerza {t['strength']:.1f} ATR · coste ≈ {cost_r(t['entry'], t['risk']):.2f}R · PAPEL, sin órdenes")
+ 
+ 
+ # ---------------------------------------------------------------- un ciclo (tras cada cierre de vela)
+-def cycle(st, syms, fetch, csv_path, max_open=0):
+-    t0 = time.time()
++def cycle(st, syms, fetch, csv_path, err_path, known, state_path):
++    """Gestiona lo abierto con las velas nuevas y luego busca señales. Devuelve la lista de avisos."""
++    t0 = now_s()
+     need = sorted(set(syms) | set(st["open"]))
+     errs = []
+ 
+@@ -208,35 +337,44 @@
+         try:
+             return fetch(s)
+         except Exception as e:  # noqa
+-            errs.append(f"{s}: {e}")
++            errs.append((s, f"{type(e).__name__}: {e}"))
+             return None
++
+     with ThreadPoolExecutor(max_workers=8) as ex:
+         dfs = dict(zip(need, ex.map(safe, need)))
++    msgs, closed_now, skipped = [], set(), 0
+ 
+-    opened, closed, just_closed = [], [], set()
+-    # 1) gestionar lo abierto con las velas cerradas desde la ultima vez
++    # 1) lo abierto: velas nuevas desde la ultima vez (stop, trailing, tiempo)
+     for sym, t in list(st["open"].items()):
+         df = dfs.get(sym)
+         if df is None or len(df) < ATR_N * 3:
+             continue
+         a = atr(df["high"], df["low"], df["close"]).values
+-        tm, o, h, l = (df[k].values for k in ("time", "open", "high", "low"))
++        tm, o, h, l, c = (df[k].values for k in ("time", "open", "high", "low", "close"))
++        stop_start = t["stop"]
+         for i in range(len(df)):
+             if tm[i] <= t["last_bar"]:
+                 continue
+             t["last_bar"] = int(tm[i])
+-            px = step(t, o[i], h[i], l[i], a[i])
++            px, kind = step(t, o[i], h[i], l[i], a[i])
++            if px is None and MAX_BARS and t["bars"] >= MAX_BARS:
++                px, kind = float(c[i]), "tiempo"
+             if px is not None:
+-                net = log_trade(csv_path, sym, t, px)
++                _, net, _, fk = close_trade(sym, t, px, kind, int(tm[i]) + TF_MS, csv_path, known)
+                 del st["open"][sym]
+-                just_closed.add(sym)
+-                closed.append(f"{'▲' if t['dir'] == 1 else '▼'} {sym} {net:+.2f}R ({t['bars']} velas)")
++                closed_now.add(sym)
++                msgs.append(f"🛑 CERRADA {arrow(t['dir'])} {sym} · salida {fmt(px)} ({fk}) · "
++                            f"{net:+.2f}R neto · {t['bars']} velas")
+                 break
++        if sym not in closed_now and t["stop"] != stop_start:
++            msgs.append(f"🔁 {arrow(t['dir'])} {sym}: stop movido a {fmt(t['stop'])} "
++                        f"({result_r(t, t['stop']):+.2f}R asegurados)")
++
+     # 2) señales nuevas (las mas fuertes primero)
+     cands = []
+     for s in syms:
+         df = dfs.get(s)
+-        if df is None or s in st["open"] or s in just_closed:
++        if df is None or s in st["open"] or s in closed_now:
+             continue
+         sg = signal(df)
+         if sg:
+@@ -246,77 +384,166 @@
+         if key in st["done"]:
+             continue
+         st["done"].append(key)
+-        if max_open and len(st["open"]) >= max_open:
++        age = now_s() - (sg["bar_time"] + TF_MS) / 1000.0
++        if age > MAX_SIGNAL_AGE:
++            skipped += 1
++            log_error(err_path, "omitida", s, f"vela de señal cerrada hace {age / 60:.0f} min: no se abre con precio viejo")
+             continue
+         t = new_trade(sg)
+         if cost_r(t["entry"], t["risk"]) > MAX_COST_R:
++            skipped += 1
++            log_error(err_path, "omitida", s, "coste ida y vuelta por encima de MAX_COST_R")
+             continue
+         st["open"][s] = t
+-        opened.append(f"{'▲' if sg['dir'] == 1 else '▼'} {s} {sg['strength']:.1f} ATR")
+-    say(f"ciclo {time.time() - t0:.0f}s · {len(dfs) - len(errs)}/{len(dfs)} monedas · abiertas {len(opened)} · cerradas {len(closed)} · "
+-        f"en curso {len(st['open'])}" + (f" · errores {len(errs)} (ej. {errs[0][:80]})" if errs else ""))
+-    if opened or closed or len(errs) > 0.5 * max(1, len(dfs)):
+-        notify(f"Bot momentum 4h (papel)\nAbiertas: {', '.join(opened) or '—'}\nCerradas: {', '.join(closed) or '—'}"
+-               + (f"\n⚠️ fallo en {len(errs)}/{len(dfs)} monedas: {errs[0][:120]}" if len(errs) > 0.5 * len(dfs) else ""))
+-    return opened, closed
++        save(state_path, st)                          # se guarda al abrir, antes de seguir
++        msgs.append(entry_msg(s, t))
++
++    for s, msg in errs:
++        log_error(err_path, "api", s, msg)
++    if errs and len(errs) > 0.5 * max(1, len(need)):
++        notify(f"⚠️ Fallo al descargar {len(errs)}/{len(need)} monedas. Ejemplo: {errs[0][1][:160]}",
++               key="api", every=3600)
++    say(f"ciclo {now_s() - t0:.0f}s · descargadas {len(need) - len(errs)}/{len(need)} · abiertas {len(st['open'])} · "
++        f"omitidas {skipped} · errores {len(errs)}")
++    return msgs
++
++
++def watch(st):
++    """Entre cierres: mira el precio de cada operacion abierta y avisa si queda cerca del stop o lo ha cruzado."""
++    if not st["open"]:
++        return
++    prices = last_prices()
++    for sym, t in list(st["open"].items()):
++        px = prices.get(sym)
++        if px is None:
++            continue
++        dist = t["dir"] * (px - t["stop"]) / t["risk"]           # R que faltan hasta el stop (<= 0: cruzado)
++        if dist <= 0:
++            notify(f"🚨 {arrow(t['dir'])} {sym}: el precio ({fmt(px)}) ha cruzado el stop ({fmt(t['stop'])}). "
++                   "En papel la salida se registra al cierre de la vela, con precio = stop.",
++                   key=f"hit|{sym}|{t['stop']}", every=3600)
++        elif dist <= PROX_R:
++            notify(f"⚠️ {arrow(t['dir'])} {sym}: a {dist:.2f}R del stop ({fmt(t['stop'])}) · precio {fmt(px)}",
++                   key=f"near|{sym}|{t['stop']}", every=3600)
++
++
++def wait_candle(sym):
++    """Espera hasta CANDLE_WAIT s a que BingX publique la ultima vela cerrada. -> True si ya esta."""
++    if not sym:
++        return False
++    expected = (int(now_s() * 1000) // TF_MS - 1) * TF_MS
++    t_end = now_s() + CANDLE_WAIT
++    while True:
++        try:
++            df = klines(sym, limit=3)
++            if len(df) and int(df["time"].iloc[-1]) >= expected:
++                return True
++        except Exception:  # noqa
++            pass
++        if now_s() >= t_end:
++            return False
++        time.sleep(5)
+ 
+ 
+ # ---------------------------------------------------------------- informe
+-def report(csv_path):
+-    if not os.path.exists(csv_path):
+-        print("Todavia no hay operaciones cerradas.")
++def report(csv_path, err_path):
++    if not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0:
++        print("Todavía no hay operaciones cerradas.")
+         return
+     df = pd.read_csv(csv_path)
+-    r, bt = df["R_neto"].to_numpy(float), df["bar_time"].to_numpy()
++    r, bt = df["R_neto"].to_numpy(float), df["bar_time"].to_numpy(float)
+     n, m = len(r), r.mean()
+-    s = pd.Series(r - m).groupby(bt // (7 * 86_400_000)).sum()
++    s = pd.Series(r - m).groupby((bt // (7 * 86_400_000)).astype("int64")).sum()
+     se = math.sqrt(float((s ** 2).sum())) / n if n > 1 else float("nan")
+     t = m / se if se and se > 0 else float("nan")
+     gp, gl = r[r > 0].sum(), -r[r < 0].sum()
+     days = max(1.0, (bt.max() - bt.min()) / 86_400_000 + 1)
+-    print(f"{n} operaciones cerradas en ~{days:.0f} dias ({n / days:.1f}/dia) · win {100 * (r > 0).mean():.0f}% · "
++    print(f"{n} operaciones en ~{days:.0f} días ({n / days:.1f}/día) · acierto {100 * (r > 0).mean():.0f}% · "
+           f"R neto medio {m:+.3f} · total {r.sum():+.1f} R · PF {gp / gl if gl > 0 else float('inf'):.2f}")
+-    print(f"t con error agrupado por semana: {t:.2f}   (SE {se:.3f}: solo se distingue de 0 una ventaja >= {2 * se:.2f} R)")
++    if n > 1:
++        print(f"t con error agrupado por semana: {t:.2f} · SE {se:.3f} → con este tamaño solo se distingue "
++              f"una ventaja >= {2 * se:.2f} R")
++    else:
++        print("Con una sola operación no hay error estándar que calcular.")
++    kind = df["exit_kind"].fillna("antigua") if "exit_kind" in df else pd.Series("antigua", index=df.index)
++    print("\nPor tipo de salida:")
++    for k, g in df.assign(kind=kind).groupby("kind"):
++        x = g["R_neto"].to_numpy(float)
++        print(f"  {k:<14}{len(x):>6} ops · acierto {100 * (x > 0).mean():>3.0f}% · "
++              f"R neto medio {x.mean():+.3f} · total {x.sum():+.1f}")
++    print("\nPor dirección:")
+     for nm, d in (("LONG", 1), ("SHORT", -1)):
+-        x = r[df["dir"].to_numpy() == d]
+-        print(f"  {nm:<6}{len(x):>5} · R neto {x.mean() if len(x) else float('nan'):+.3f}")
++        x = df.loc[df["dir"] == d, "R_neto"].to_numpy(float)
++        if len(x):
++            print(f"  {nm:<14}{len(x):>6} ops · R neto medio {x.mean():+.3f}")
++    if "mfe_R" in df:
++        big = df[df["mfe_R"].fillna(0) >= 1.0]
++        if len(big):
++            print(f"\nLlegaron a +1R en algún momento: {len(big)} ops · acabaron en ≤0 neto el "
++                  f"{100 * (big['R_neto'] <= 0).mean():.0f}% · devolvieron "
++                  f"{(big['mfe_R'] - big['R_bruto']).mean():.2f}R de media desde su máximo")
++    if os.path.exists(err_path):
++        e = pd.read_csv(err_path)
++        e = e[e["t"] >= now_s() - 7 * 86400]
++        if len(e):
++            print("\nErrores y omisiones últimos 7 días: "
++                  + " · ".join(f"{k} {v}" for k, v in e["kind"].value_counts().items()))
+     if n < 300:
+-        print(f"\nFaltan {300 - n} operaciones (~{(300 - n) / max(n / days, 0.01):.0f} dias) para poder juzgar (n >= 300).")
++        print(f"\nFaltan {300 - n} operaciones (~{(300 - n) / max(n / days, 0.01):.0f} días) para juzgar (n ≥ 300).")
+     elif m > 0 and t >= 2:
+-        print("\nSupera t >= 2. Ahora: python analiza_csv.py --file paper_trades.csv  (costes x2, sin mejores monedas, LONG/SHORT, cuenta con MAX_OPEN).")
++        print("\nSupera t ≥ 2. Siguiente paso: python analiza_csv.py --file paper_trades.csv "
++              "(costes x2, sin mejores monedas, LONG/SHORT, cuenta con MAX_OPEN).")
+     else:
+-        print("\nSIN evidencia de ventaja con datos nuevos. No pases a real.")
++        print("\nSin evidencia de ventaja con datos nuevos. No pases a real.")
+ 
+ 
+ # ---------------------------------------------------------------- bucle
+ def main(argv=None):
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--once", action="store_true", help="un solo ciclo y salir")
+-    ap.add_argument("--report", action="store_true", help="estadisticas de lo acumulado")
++    ap.add_argument("--report", action="store_true", help="estadisticas, salidas por tipo y errores")
+     ap.add_argument("--symbols", type=int, default=60, help="monedas con mas volumen a vigilar")
+     ap.add_argument("--min-vol", type=float, default=float(os.getenv("MIN_QUOTE_VOLUME", 5_000_000)))
+-    ap.add_argument("--max-open", type=int, default=0, help="tope de operaciones abiertas (0 = sin tope: registra todas las señales)")
+     a = ap.parse_args(argv)
+     os.makedirs(DATA_DIR, exist_ok=True)
+-    csv_path, st_path = os.path.join(DATA_DIR, "paper_trades.csv"), os.path.join(DATA_DIR, "paper_state.json")
++    csv_path = os.path.join(DATA_DIR, "paper_trades.csv")
++    err_path = os.path.join(DATA_DIR, "paper_errors.csv")
++    st_path = os.path.join(DATA_DIR, "paper_state.json")
+     if a.report:
+-        return report(csv_path)
+-
++        return report(csv_path, err_path)
++    migrate_csv(csv_path)
++    known = load_known(csv_path)
+     st = load(st_path)
+-    say(f"Bot momentum {TF} (PAPEL) · cambio de {LOOKBACK} velas > {THR:g} ATR · stop y trailing {K:g} ATR · {a.symbols} monedas")
+-    first = True
++    say(f"Bot momentum {TF} (PAPEL) · cambio de {LOOKBACK} velas > {THR:g} ATR · stop y trailing {K:g} ATR · "
++        f"{a.symbols} monedas · abiertas {len(st['open'])}")
++    notify(f"🤖 Bot momentum {TF} (PAPEL) iniciado · abiertas: {len(st['open'])} · "
++           f"aviso de salida a {PROX_R:g}R del stop · registro: {csv_path}")
++    next_cycle = 0.0
+     while True:
+-        if not first:
+-            now = time.time()
+-            time.sleep(max(1, (int(now // (TF_MS / 1000)) + 1) * (TF_MS / 1000) + CLOSE_DELAY - now))
+-        first = False
+-        try:
+-            cycle(st, universe(a.symbols, a.min_vol), klines, csv_path, a.max_open)
+-            save(st_path, st)
+-        except Exception as e:  # noqa
+-            say(f"error en el ciclo: {type(e).__name__}: {e}")
+-        if a.once:
+-            return
++        now = now_s()
++        if now >= next_cycle:
++            try:
++                syms = universe(a.symbols, a.min_vol)
++                if not wait_candle(syms[0] if syms else None):
++                    log_error(err_path, "vela", "", "la vela cerrada no estaba publicada a tiempo")
++                    notify("⚠️ BingX aún no ha publicado la vela cerrada: se evalúa con la anterior "
++                           "(las señales viejas no se abren).", key="vela", every=3600)
++                msgs = cycle(st, syms, klines, csv_path, err_path, known, st_path)
++                if msgs:
++                    notify("\n".join(msgs))
++                save(st_path, st)
++            except Exception as e:  # noqa
++                log_error(err_path, "ciclo", "", f"{type(e).__name__}: {e}")
++                notify(f"⚠️ Fallo en el ciclo: {type(e).__name__}: {e}", key="ciclo", every=3600)
++            next_cycle = (int(now_s() // TF_S) + 1) * TF_S + CLOSE_DELAY
++            if a.once:
++                return
++        else:
++            try:
++                watch(st)
++            except Exception as e:  # noqa
++                say(f"vigilancia: {type(e).__name__}: {e}")
++        time.sleep(min(WATCH_SECS, max(1.0, next_cycle - now_s())))
+ 
+ 
+ if __name__ == "__main__":
+--- a/backtest.py
++++ b/backtest.py
+@@ -104,7 +104,8 @@
+ 
+     rows, trades = [], []
+     for tf in tfs:
+-        for nb in breaks:
++        # momentum no usa la longitud de ruptura: repetirla duplicaba cada operacion en el CSV (y el t de analiza_csv)
++        for nb in (breaks if args.strategy == "donchian" else breaks[:1]):
+             for kt in ktrails:
+                 var = (f"mom{args.lookback}x{args.thr:g}_k{kt:g}" if args.strategy == "momentum" else f"n{nb}_k{kt:g}")
+                 p = Params(name=args.strategy, lookback=args.lookback, thr=args.thr, n_break=nb, ema_len=args.ema,
+--- a/bingx.py
++++ b/bingx.py
+@@ -42,6 +42,11 @@
+     pass
+ 
+ 
++class BingXAmbiguous(BingXError):
++    """Escritura sin respuesta valida: la orden PUDO ejecutarse. No se reenvia a ciegas."""
++    pass
++
++
+ class BingX:
+     def __init__(self):
+         self.base = config.BINGX_BASE_URL
+@@ -72,6 +77,9 @@
+                 r = self.s.request(method, url, headers=headers, timeout=15)
+                 j = r.json()
+             except Exception as e:  # noqa
++                if method == "POST":
++                    # Una orden puede haber llegado a BingX aunque no haya respuesta: no se reenvia (duplicaria la orden).
++                    raise BingXAmbiguous(f"{path}: sin respuesta valida ({e})")
+                 if attempt == retries - 1:
+                     raise BingXError(f"red/JSON: {e}")
+                 time.sleep(1.5 * (attempt + 1))
+--- a/config.py
++++ b/config.py
+@@ -76,6 +76,11 @@
+ MAX_SLIPPAGE_R = _f("MAX_SLIPPAGE_R", 0.15)
+ WEEKLY_LOSS_R = _f("WEEKLY_LOSS_R", 6)   # real: si las cerradas de 7 dias suman <= -N R, no se abren mas (0 = apagado)
+ 
++PROX_R = _f("PROX_R", 0.5)                # aviso cuando el precio queda a menos de esto (en R) del stop (0 = apagado)
++MAX_BARS = _i("MAX_BARS", 600)            # cierre a mercado tras N velas, como backtest.py (0 = sin limite)
++FREEZE_ERRORS = _i("FREEZE_ERRORS", 3)    # errores operativos en 24 h que paran las entradas
++FREEZE_HOURS = _f("FREEZE_HOURS", 12)     # duracion del freno operativo
++
+ STATE_FILE = _s("STATE_FILE", "state.json")
+ 
+ # ---- estrategia: ruptura Donchian + filtro EMA + stop/trailing por ATR
+--- a/main.py
++++ b/main.py
+@@ -134,6 +134,9 @@
+             return False                       # ya hay operacion en este simbolo: se deja correr el trailing
+         if trader.exited_on_or_after(sym, sg["bar_time"]):
+             return False                       # cerro en esta misma vela: el backtest tampoco reabre
++        if trader.frozen():
++            log.info("Freno operativo activo: señal %s omitida", sym)
++            return False
+         if trader.halted():
+             log.info("Freno semanal activo: señal %s omitida", sym)
+             return False
+@@ -169,8 +172,36 @@
+ 
+ 
+ # ---------------------------------------------------------------- ciclo
++def wait_candle(tf, deadline=90):
++    """Espera a que BingX publique la vela cerrada de `tf`. Si no, las señales de esa vela se pierden en silencio:
++    el ciclo mira la vela anterior y la nueva nunca se evalúa."""
++    try:
++        syms = universe()
++    except Exception:  # noqa
++        return False
++    if not syms:
++        return False
++    ms = tf_ms(tf)
++    expected = (int(time.time() * 1000) // ms - 1) * ms
++    t_end = time.time() + deadline
++    while True:
++        try:
++            df = to_df(bx.klines(syms[0], tf, 3), ms)
++            if len(df) and int(df["time"].iloc[-1]) >= expected:
++                return True
++        except Exception:  # noqa
++            pass
++        if time.time() >= t_end:
++            return False
++        time.sleep(5)
++
++
+ def scan_cycle(tf):
+     t0 = time.time()
++    if not wait_candle(tf):
++        log.warning("[%s] BingX aún no publica la vela cerrada", tf)
++        tg.send(f"⚠️ <b>{tf}</b>: BingX aún no publica la vela cerrada tras esperar. Si se repite, revisa la API: "
++                "las señales de esa vela no se evaluarán.")
+     # 1) primero el trailing de lo que ya esta abierto (con la vela que acaba de cerrar)
+     trader.manage(tf)
+ 
+@@ -202,7 +233,12 @@
+             sigs.append((r["symbol"], dict(sg, bar_time=int(r["times"][sg["bar"]]))))
+     sigs.sort(key=lambda x: x[1]["brk"], reverse=True)       # primero las rupturas mas fuertes
+     sent = 0
+-    for sym, sg in (sigs if config.DRY_RUN else sigs[:config.MAX_SIGNALS_PER_CYCLE]):
++    lim = sigs if config.DRY_RUN else sigs[:config.MAX_SIGNALS_PER_CYCLE]
++    if len(lim) < len(sigs):
++        log.warning("[%s] %d señales omitidas por MAX_SIGNALS_PER_CYCLE", tf, len(sigs) - len(lim))
++        tg.send(f"⚠️ {tf}: {len(sigs) - len(lim)} señal(es) no operadas por el límite de "
++                f"{config.MAX_SIGNALS_PER_CYCLE} por ciclo.")
++    for sym, sg in lim:
+         try:
+             if process_signal(sym, tf, sg):
+                 sent += 1
+@@ -251,6 +287,7 @@
+             log.error("Faltan BINGX_API_KEY / BINGX_API_SECRET")
+             sys.exit(1)
+         bx.set_hedge()
++        trader.reconcile()
+     tg.send(f"🤖 <b>Bot de tendencia BingX iniciado</b>\nModo: {mode}\n"
+             f"Estrategia: {strat_desc()} · TF: {', '.join(config.TIMEFRAMES)} · "
+             f"stop {params.k_stop:g} ATR · trailing {params.k_trail:g} ATR\n"
+--- a/telegram_bot.py
++++ b/telegram_bot.py
+@@ -1,4 +1,6 @@
++import html
+ import logging
++import re
+ import time
+ 
+ import requests
+@@ -6,6 +8,7 @@
+ import config
+ 
+ log = logging.getLogger("telegram")
++_TAGS = re.compile(r"</?(?:b|i|code|pre)>")
+ 
+ 
+ def send(text):
+@@ -14,16 +17,22 @@
+         return
+     url = f"https://api.telegram.org/bot{config.TG_TOKEN}/sendMessage"
+     for chunk in [text[i:i + 3900] for i in range(0, len(text), 3900)]:
++        payload = {"chat_id": config.TG_CHAT, "text": chunk, "parse_mode": "HTML",
++                   "disable_web_page_preview": "true"}
+         for attempt in range(3):
+             try:
+-                r = requests.post(url, data={"chat_id": config.TG_CHAT, "text": chunk,
+-                                             "parse_mode": "HTML",
+-                                             "disable_web_page_preview": "true"}, timeout=15)
++                r = requests.post(url, data=payload, timeout=15)
+                 if r.status_code == 429:
+                     time.sleep(r.json().get("parameters", {}).get("retry_after", 3))
+                     continue
+                 if r.ok:
+                     break
++                if r.status_code == 400 and "parse" in r.text.lower():
++                    # HTML mal formado (p. ej. un & o un < dentro de un mensaje de error): se envia en texto plano.
++                    # Antes el aviso se perdia sin rastro justo cuando mas importaba (errores de red con URLs).
++                    plain = html.unescape(_TAGS.sub("", chunk))
++                    payload = {"chat_id": config.TG_CHAT, "text": plain, "disable_web_page_preview": "true"}
++                    continue
+                 log.warning("Telegram %s %s", r.status_code, r.text[:200])
+                 break
+             except Exception as e:  # noqa
+--- a/trader.py
++++ b/trader.py
+@@ -1,3 +1,17 @@
++"""
++trader.py — gestiona las operaciones en modo papel (DRY_RUN) o reales en BingX, con el mismo seguimiento.
++
++v2 (que cambia y por que):
++  * Si el stop inicial no se puede colocar, la posicion queda REGISTRADA y se cierra de inmediato. Antes quedaba
++    abierta, sin stop y sin vigilancia, y el mensaje decia «posición cerrada».
++  * Una orden sin respuesta no se reenvia (BingXAmbiguous): se mira la posicion real y se decide con eso.
++  * Al arrancar (reconcile) se compara lo registrado con BingX: una posicion desconocida no se duplica.
++  * En cada monitorizacion se comprueba que el stop sigue vivo y se avisa si el precio se acerca al stop (PROX_R).
++  * Los errores operativos se guardan; demasiados en 24 h paran las entradas durante FREEZE_HOURS.
++  * Tiempo maximo (MAX_BARS) como en backtest.py, tambien en real.
++  * Cada salida registra su tipo (stop inicial, trailing, hueco, tiempo, emergencia) y su MFE/MAE.
++"""
++import html
+ import json
+ import logging
+ import os
+@@ -6,11 +20,13 @@
+ 
+ import config
+ import telegram_bot as tg
+-from bingx import BingX, BingXError, to_df
+-from strategy import advance, atr_values, cost_r, new_trade, ratchet, result_r
++from bingx import BingX, BingXAmbiguous, BingXError, to_df
++from strategy import advance, atr_values, cost_r, new_trade, ratchet, result_r, stop_hit
+ 
+ log = logging.getLogger("trader")
+ 
++OPS_KINDS = {"orden", "stop", "estado", "reconciliacion"}   # errores operativos: cuentan para el freno
++
+ 
+ def _px(v):
+     if v is None:
+@@ -18,21 +34,29 @@
+     return f"{v:.8g}" if v < 1 else f"{v:,.4f}".rstrip("0").rstrip(".")
+ 
+ 
++def _esc(s):
++    return html.escape(str(s), quote=False)
++
++
+ class Trader:
+     """Gestiona operaciones en modo papel (DRY_RUN) o reales en BingX. Mismo seguimiento en ambos casos."""
+ 
+     def __init__(self, bx: BingX, params):
+         self.bx = bx
+         self.p = params
+-        self.lock = threading.Lock()
+-        self.state = {"trades": {}, "seen": [], "closed": [], "last_exit_bar": {}}
++        self.lock = threading.RLock()
++        self.state = {"trades": {}, "seen": [], "closed": [], "last_exit_bar": {}, "errors": [], "freeze_until": 0}
++        self.orphans = set()          # posiciones de BingX que el bot no registro: no se gestionan ni se abren de nuevo
+         self._halt_warned = 0.0
++        self._alerted = {}
+         if os.path.exists(config.STATE_FILE):
+             try:
+                 with open(config.STATE_FILE) as f:
+                     self.state.update(json.load(f))
+             except Exception as e:  # noqa
+-                log.warning("No se pudo leer el estado: %s", e)
++                log.error("No se pudo leer el estado: %s", e)
++                tg.send(f"⚠️ No se pudo leer el estado ({_esc(e)}). El bot arranca sin operaciones registradas: "
++                        "revisa BingX antes de seguir.")
+ 
+     # ---------- persistencia ----------
+     def save(self):
+@@ -42,26 +66,33 @@
+                 json.dump(self.state, f)
+             os.replace(tmp, config.STATE_FILE)
+         except Exception as e:  # noqa
+-            log.warning("No se pudo guardar el estado: %s", e)
++            log.error("No se pudo guardar el estado: %s", e)
++            self._alert("save", f"⛔ No se puede guardar el estado ({_esc(e)}). Si el bot se reinicia ahora no sabra "
++                                "de las posiciones abiertas. Revisa el disco o el Volume.", every=600)
+ 
+     def seen(self, key):
+         return key in self.state["seen"]
+ 
+     def mark_seen(self, key):
+-        self.state["seen"].append(key)
+-        self.state["seen"] = self.state["seen"][-3000:]
+-        self.save()
++        with self.lock:                       # antes se guardaba sin bloqueo: podia fallar en silencio con otro hilo
++            self.state["seen"].append(key)
++            self.state["seen"] = self.state["seen"][-3000:]
++            self.save()
+ 
+     def open_count(self):
+-        return len(self.state["trades"])
++        return len(self.state["trades"]) + len(self.orphans)
+ 
+     def has_trade(self, symbol):
+-        return symbol in self.state["trades"]
++        return symbol in self.state["trades"] or symbol in self.orphans
+ 
+     def exited_on_or_after(self, symbol, bar_time):
+         """El backtest no reabre en la misma vela en que cierra: aqui igual."""
+         return bar_time <= self.state.get("last_exit_bar", {}).get(symbol, 0)
+ 
++    def frozen(self):
++        """Freno operativo: tras varios errores operativos en 24 h no se abren operaciones durante FREEZE_HOURS."""
++        return time.time() < self.state.get("freeze_until", 0)
++
+     def halted(self):
+         """Solo en REAL: freno de seguridad si las operaciones reales de los ultimos 7 dias suman <= -WEEKLY_LOSS_R."""
+         if config.DRY_RUN or config.WEEKLY_LOSS_R <= 0:
+@@ -76,12 +107,69 @@
+                     f"(límite −{config.WEEKLY_LOSS_R:g}R). No se abren nuevas hasta que salgan de esa ventana.")
+         return True
+ 
++    # ---------- avisos y errores ----------
++    def _alert(self, key, text, every=900):
++        """Telegram sin repetir el mismo aviso mas de una vez cada `every` segundos."""
++        now = time.time()
++        if now - self._alerted.get(key, 0) < every:
++            return
++        self._alerted[key] = now
++        log.warning(text)
++        tg.send(text)
++
++    def _err(self, kind, sym, msg, quiet=False):
++        """Guarda un error operativo. Si hay demasiados en 24 h, para las entradas durante FREEZE_HOURS."""
++        now = time.time()
++        with self.lock:
++            self.state["errors"].append({"t": int(now), "kind": kind, "sym": sym or "", "msg": str(msg)[:300]})
++            self.state["errors"] = self.state["errors"][-500:]
++            recent = [e for e in self.state["errors"] if e["kind"] in OPS_KINDS and e["t"] >= now - 86400]
++            freeze = len(recent) >= config.FREEZE_ERRORS and now >= self.state.get("freeze_until", 0)
++            if freeze:
++                self.state["freeze_until"] = now + config.FREEZE_HOURS * 3600
++            self.save()
++        log.error("[%s] %s %s", kind, sym, msg)
++        if not quiet:
++            self._alert(f"err|{kind}|{sym}", f"❌ Error operativo ({kind}) {_esc(sym or '')}: "
++                                             f"{_esc(str(msg)[:250])}", every=300)
++        if freeze:
++            tg.send(f"⛔ <b>Freno operativo</b>: {len(recent)} errores operativos en 24 h. No se abren operaciones "
++                    f"nuevas durante {config.FREEZE_HOURS:g} h. Revisa BingX y el registro de errores.")
++
++    # ---------- arranque: lo registrado frente a BingX ----------
++    def reconcile(self):
++        """Al arrancar en REAL: compara lo que hay en BingX con lo que recuerda el bot."""
++        if config.DRY_RUN:
++            return
++        if config.STATE_FILE == "state.json":
++            tg.send("⚠️ STATE_FILE es «state.json» (relativo). En Railway se borra en cada despliegue: "
++                    "usa un Volume y STATE_FILE=/data/state.json.")
++        try:
++            pos = self.bx.positions()
++        except BingXError as e:
++            self._err("reconciliacion", None, f"no se pudieron leer las posiciones al arrancar: {e}")
++            return
++        held = {}
++        for p in pos:
++            amt = abs(float(p.get("positionAmt", 0) or 0))
++            if amt > 0:
++                held.setdefault(p.get("symbol"), []).append(f"{p.get('positionSide', 'BOTH')} {amt:g}")
++        for sym, lst in held.items():
++            if sym not in self.state["trades"]:
++                self.orphans.add(sym)
++                self._err("reconciliacion", sym, f"hay posicion en BingX que el bot no registro ({', '.join(lst)}). "
++                                                 f"No la gestiono y no abrire otra en {sym}.")
++        for sym, t in self.state["trades"].items():
++            if not t["paper"] and sym not in held:
++                log.warning("%s figura abierta en el estado pero no hay posicion en BingX: se cerrara en el registro", sym)
++
+     # ---------- apertura ----------
+     def open_trade(self, symbol, tf, sg, bar_time_ms):
+         """Devuelve (ok, info_dict_o_mensaje)."""
+         tr = new_trade(sg["entry"], sg["sl"], sg["dir"], sg["k_trail"])
+         tr.update(symbol=symbol, tf=tf, last_bar=int(bar_time_ms), opened=int(time.time()),
+-                  paper=bool(config.DRY_RUN), ids={}, qty=0.0, sl_live=sg["sl"], last_close=sg["entry"])
++                  paper=bool(config.DRY_RUN), ids={}, qty=0.0, sl_live=sg["sl"], last_close=sg["entry"],
++                  mfe=0.0, mae=0.0)
+         if config.DRY_RUN:
+             with self.lock:
+                 self.state["trades"][symbol] = tr
+@@ -113,16 +201,45 @@
+             return False, f"cantidad {qty} menor al mínimo {mq} (saldo insuficiente para el riesgo)"
+ 
+         bx.prepare_symbol(symbol, config.LEVERAGE)
+-        entry_id = bx.order(symbol, entry_side, pos_side, "MARKET", qty)
++        try:
++            before = self._amt_side(symbol, long)
++        except BingXError as e:
++            return False, f"no se pudo leer la posición antes de entrar: {e}"
++        try:
++            entry_id = bx.order(symbol, entry_side, pos_side, "MARKET", qty)
++        except BingXAmbiguous as e:
++            # Sin respuesta: la orden pudo entrar. No se reenvia; se mira la posicion real.
++            after = self._amt_side_retry(symbol, long)
++            if after is None:
++                self._err("estado", symbol, f"orden de entrada sin respuesta y posicion no verificable: {e}")
++                with self.lock:
++                    self.state["freeze_until"] = max(self.state.get("freeze_until", 0), time.time() + 3600)
++                    self.save()
++                return False, "estado incierto: no se sabe si la orden entró. Revisa BingX antes de seguir."
++            filled = after - before
++            if filled <= 1e-12:
++                return False, f"la orden no llegó a ejecutarse ({e})"
++            qty, entry_id = bx.fmt_qty(symbol, filled), "sin-respuesta"
++        except BingXError as e:
++            return False, f"orden de entrada rechazada: {e}"
++
+         sl_p = bx.fmt_price(symbol, sg["sl"])
++        tr.update(qty=qty, ids={"entry": entry_id}, sl_live=None)
+         try:
+             sl_id = bx.order(symbol, exit_side, pos_side, "STOP_MARKET", qty, sl_p)
+         except BingXError as e:
+-            try:
+-                bx.order(symbol, exit_side, pos_side, "MARKET", qty)     # sin stop no se queda abierto
+-            except BingXError:
+-                pass
+-            return False, f"no se pudo colocar el stop, posición cerrada: {e}"
++            # Hay posicion sin stop: se registra para vigilarla y se cierra ya.
++            with self.lock:
++                self.state["trades"][symbol] = tr
++                self.save()
++            self._err("stop", symbol, f"no se pudo colocar el stop inicial: {e}")
++            res = self._market_close(symbol, tr, "sin stop")
++            if res == "closed":
++                return False, f"no se pudo colocar el stop ({e}); la posición se cerró de inmediato"
++            if res == "none":
++                return False, f"no se pudo colocar el stop ({e}); no había posición que cerrar"
++            return False, (f"no se pudo colocar el stop ({e}) y el cierre de emergencia falló: la posición sigue "
++                           f"abierta y el bot la reintentará cada {config.MONITOR_SECS} s")
+         tr.update(qty=qty, ids={"entry": entry_id, "sl": sl_id}, sl_live=sl_p)
+         with self.lock:
+             self.state["trades"][symbol] = tr
+@@ -130,10 +247,61 @@
+         return True, dict(paper=False, qty=qty, risk_usdt=risk_usdt, equity=equity, notional=qty * px_now,
+                           margin=qty * px_now / config.LEVERAGE, capped=capped, ids=tr["ids"])
+ 
++    # ---------- posicion y cierres ----------
++    def _amt_side(self, sym, long):
++        side = "LONG" if long else "SHORT"
++        amt = 0.0
++        for p in self.bx.positions(sym):
++            if p.get("symbol") == sym and p.get("positionSide") in (side, "BOTH"):
++                amt += abs(float(p.get("positionAmt", 0) or 0))
++        return amt
++
++    def _amt_side_retry(self, sym, long, tries=3):
++        for _ in range(tries):
++            try:
++                return self._amt_side(sym, long)
++            except BingXError:
++                time.sleep(2)
++        return None
++
++    def _position_amt(self, sym, t):
++        return self._amt_side(sym, t["dir"] == 1)
++
++    def _market_close(self, sym, t, why):
++        """Cierra a mercado lo que haya abierto (antes cancela las ordenes del simbolo). -> 'closed' | 'none' | 'failed'."""
++        bx = self.bx
++        long = t["dir"] == 1
++        exit_side, pos_side = ("SELL", "LONG") if long else ("BUY", "SHORT")
++        try:
++            bx.cancel_all(sym)
++            amt = self._amt_side(sym, long)
++            if amt <= 0:
++                with self.lock:
++                    self.state["trades"].pop(sym, None)
++                    self.save()
++                return "none"
++            bx.order(sym, exit_side, pos_side, "MARKET", bx.fmt_qty(sym, amt))
++        except BingXError as e:
++            with self.lock:
++                t["needs_close"] = True
++                self.state["trades"][sym] = t
++                self.save()
++            self._err("estado", sym, f"cierre de emergencia ({why}) fallido: {e}")
++            return "failed"
++        try:
++            px = bx.price(sym)
++        except BingXError:
++            px = t.get("last_close", t["entry"])
++        t["needs_close"] = False
++        self._close(sym, t, px, f"cierre de emergencia ({why})")
++        return "closed"
++
+     # ---------- seguimiento (una vez por cierre de vela de la temporalidad de cada operacion) ----------
+     def manage(self, tf):
+-        for sym, t in list(self.state["trades"].items()):
+-            if t["tf"] != tf:
++        with self.lock:
++            items = list(self.state["trades"].items())
++        for sym, t in items:
++            if t["tf"] != tf or t.get("needs_close"):
+                 continue
+             try:
+                 self._manage_one(sym, t)
+@@ -142,6 +310,17 @@
+             except Exception as e:  # noqa
+                 log.exception("manage %s: %s", sym, e)
+ 
++    @staticmethod
++    def _extremes(t, h, l):
++        """Maximo y minimo a favor/en contra desde la entrada, en R (para diagnostico, no cambia ninguna regla)."""
++        risk, e = t["risk"], t["entry"]
++        if t["dir"] == 1:
++            t["mfe"] = max(t.get("mfe", 0.0), (h - e) / risk)
++            t["mae"] = min(t.get("mae", 0.0), (l - e) / risk)
++        else:
++            t["mfe"] = max(t.get("mfe", 0.0), (e - l) / risk)
++            t["mae"] = min(t.get("mae", 0.0), (e - h) / risk)
++
+     def _manage_one(self, sym, t):
+         bx = self.bx
+         tf_ms = config.TF_SECONDS[t["tf"]] * 1000
+@@ -150,7 +329,7 @@
+             return
+         atr = atr_values(df, self.p.atr_len)
+         times, o, h, l, c = (df[k].values for k in ("time", "open", "high", "low", "close"))
+-        exit_px = None
++        exit_px, time_exit = None, False
+         old_stop = t["stop"]
+         for i in range(len(df)):
+             if int(times[i]) <= t["last_bar"]:
+@@ -158,14 +337,30 @@
+             t["last_bar"] = int(times[i])
+             t["last_close"] = float(c[i])
+             if t["paper"]:
++                if stop_hit(t, o[i], h[i], l[i]) is None:
++                    self._extremes(t, h[i], l[i])
+                 exit_px = advance(t, o[i], h[i], l[i], atr[i])
+                 if exit_px is not None:
+                     break
+             else:
++                hit = (t["dir"] == 1 and l[i] <= t["stop"]) or (t["dir"] == -1 and h[i] >= t["stop"])
++                if not hit:                                   # en real el stop lo ejecuta el exchange
++                    self._extremes(t, h[i], l[i])
++                    ratchet(t, h[i], l[i], atr[i])
+                 t["bars"] += 1
+-                ratchet(t, h[i], l[i], atr[i])        # en real el stop lo ejecuta el exchange
++            if config.MAX_BARS and t["bars"] >= config.MAX_BARS:
++                time_exit = True
++                if t["paper"]:
++                    exit_px = float(c[i])
++                break
+         with self.lock:
+             self.save()
++        if time_exit:
++            if t["paper"]:
++                self._close(sym, t, exit_px, "tiempo máximo (papel)")
++            else:
++                self._market_close(sym, t, "tiempo máximo")
++            return
+         if t["paper"]:
+             if exit_px is not None:
+                 self._close(sym, t, exit_px, "stop (papel)")
+@@ -173,7 +368,7 @@
+                 tg.send(f"🔁 <b>{sym}</b> {'LONG' if t['dir'] == 1 else 'SHORT'} · {t['tf']} · mueve tu stop a "
+                         f"<code>{_px(t['stop'])}</code> ({result_r(t, t['stop']):+.2f}R asegurados)")
+             return
+-        if abs(t["stop"] - t["sl_live"]) >= 0.05 * t["risk"]:
++        if t.get("sl_live") is not None and abs(t["stop"] - t["sl_live"]) >= 0.05 * t["risk"]:
+             self._move_stop(sym, t)
+ 
+     def _move_stop(self, sym, t):
+@@ -187,8 +382,9 @@
+         try:
+             new_id = bx.order(sym, exit_side, pos_side, "STOP_MARKET", bx.fmt_qty(sym, amt), new_p)   # primero el nuevo...
+         except BingXError as e:
+-            log.warning("trailing %s: %s", sym, e)
+-            tg.send(f"⚠️ <b>{sym}</b>: no se pudo mover el stop a {_px(new_p)} ({e}). Se mantiene el anterior {_px(t['sl_live'])}.")
++            self._err("stop", sym, f"no se pudo mover el stop a {_px(new_p)}: {e}", quiet=True)
++            tg.send(f"⚠️ <b>{sym}</b>: no se pudo mover el stop a {_px(new_p)} ({_esc(e)}). "
++                    f"Se mantiene el anterior {_px(t['sl_live'])}.")
+             return
+         bx.cancel(sym, t["ids"].get("sl"))                                                      # ...y luego se cancela el viejo
+         t["ids"]["sl"] = new_id
+@@ -199,49 +395,123 @@
+         tg.send(f"🔁 <b>{sym}</b> {'LONG' if long else 'SHORT'} · trailing: stop movido a <code>{_px(new_p)}</code> "
+                 f"({r_lock:+.2f}R asegurados)")
+ 
+-    def _position_amt(self, sym, t):
+-        side = "LONG" if t["dir"] == 1 else "SHORT"
+-        amt = 0.0
+-        for p in self.bx.positions(sym):
+-            if p.get("symbol") == sym and p.get("positionSide") in (side, "BOTH"):
+-                amt += abs(float(p.get("positionAmt", 0) or 0))
+-        return amt
++    def _check_stop(self, sym, t):
++        """Comprueba que el stop de BingX sigue vivo. Si ha desaparecido (cancelado a mano o por error), se vuelve a poner."""
++        sl = t["ids"].get("sl")
++        if not sl:
++            return
++        try:
++            o = self.bx.get_order(sym, sl)
++        except BingXError as e:
++            log.warning("get_order %s: %s", sym, e)
++            return
++        status = str(o.get("status", "")).upper()
++        if status in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED"):
++            self._err("stop", sym, f"el stop de BingX ha desaparecido ({status}); se vuelve a poner")
++            self._replace_stop(sym, t)
+ 
+-    # ---------- deteccion de cierre en real (cada MONITOR_SECS) ----------
+-    def monitor(self):
+-        real = {s: t for s, t in self.state["trades"].items() if not t["paper"]}
+-        if not real:
++    def _replace_stop(self, sym, t):
++        bx = self.bx
++        long = t["dir"] == 1
++        exit_side, pos_side = ("SELL", "LONG") if long else ("BUY", "SHORT")
++        amt = self._amt_side(sym, long)
++        if amt <= 0:
+             return
++        new_p = bx.fmt_price(sym, t["stop"])
+         try:
+-            pos = self.bx.positions()
++            t["ids"]["sl"] = bx.order(sym, exit_side, pos_side, "STOP_MARKET", bx.fmt_qty(sym, amt), new_p)
++            t["sl_live"] = new_p
++            with self.lock:
++                self.save()
++            tg.send(f"🔁 <b>{sym}</b>: stop restaurado en <code>{_px(new_p)}</code>.")
+         except BingXError as e:
+-            log.warning("positions: %s", e)
++            self._err("stop", sym, f"no se pudo restaurar el stop: {e}")
++            self._market_close(sym, t, "sin stop")       # posicion sin proteccion: se cierra
++
++    def _watch(self, sym, t):
++        """Avisa si el precio se acerca al stop (a menos de PROX_R) o lo cruza. No cierra nada."""
++        if config.PROX_R <= 0:
+             return
+-        for sym, t in real.items():
+-            if time.time() - t["opened"] < 90:          # margen para que la posicion aparezca
+-                continue
+-            side = "LONG" if t["dir"] == 1 else "SHORT"
+-            amt = sum(abs(float(p.get("positionAmt", 0) or 0)) for p in pos
+-                      if p.get("symbol") == sym and p.get("positionSide") in (side, "BOTH"))
+-            if amt > 0:
+-                continue
+-            exit_px, how = t["stop"], "cierre (stop/manual)"
++        try:
++            px = self.bx.price(sym)
++        except BingXError:
++            return
++        t["last_close"] = px
++        dist = t["dir"] * (px - t["stop"]) / t["risk"]          # R que faltan hasta el stop (<= 0: cruzado)
++        arrow = "▲" if t["dir"] == 1 else "▼"
++        mode = "PAPEL" if t["paper"] else "REAL"
++        if dist <= 0:
++            note = ("En papel la salida se registra al cierre de la vela, con precio = stop." if t["paper"]
++                    else "El stop de BingX debería ejecutarse ya; si no, revisa la posición.")
++            self._alert(f"hit|{sym}|{t['stop']}", f"🚨 {arrow} {sym} ({mode}): precio {_px(px)} cruzó el stop "
++                        f"{_px(t['stop'])}. {note}", every=3600)
++        elif dist <= config.PROX_R:
++            self._alert(f"near|{sym}|{t['stop']}", f"⚠️ {arrow} {sym} ({mode}): a {dist:.2f}R del stop "
++                        f"{_px(t['stop'])} · precio {_px(px)}", every=3600)
++
++    def monitor(self):
++        """Cada MONITOR_SECS: cierres en real, cierres pendientes, stop vivo y avisos de proximidad (real y papel)."""
++        with self.lock:
++            items = list(self.state["trades"].items())
++        if not items:
++            return
++        pos = None
++        if any(not t["paper"] for _, t in items):
+             try:
+-                o = self.bx.get_order(sym, t["ids"].get("sl")) if t["ids"].get("sl") else {}
+-                if str(o.get("status", "")).upper() == "FILLED":
+-                    ap = float(o.get("avgPrice") or 0)
+-                    exit_px, how = (ap if ap > 0 else t["sl_live"]), "stop ejecutado"
+-            except BingXError:
+-                pass
+-            self.bx.cancel_all(sym)
+-            self._close(sym, t, exit_px, how)
++                pos = self.bx.positions()
++            except BingXError as e:
++                log.warning("positions: %s", e)
++        for sym, t in items:
++            try:
++                if t["paper"]:
++                    self._watch(sym, t)
++                    continue
++                if pos is None:
++                    continue
++                if t.get("needs_close"):
++                    self._market_close(sym, t, "reintento")
++                    continue
++                if time.time() - t["opened"] < 90:          # margen para que la posicion aparezca
++                    continue
++                side = "LONG" if t["dir"] == 1 else "SHORT"
++                amt = sum(abs(float(p.get("positionAmt", 0) or 0)) for p in pos
++                          if p.get("symbol") == sym and p.get("positionSide") in (side, "BOTH"))
++                if amt > 0:
++                    self._check_stop(sym, t)
++                    self._watch(sym, t)
++                    continue
++                exit_px, how = t["stop"], "cierre (stop/manual)"
++                try:
++                    o = self.bx.get_order(sym, t["ids"].get("sl")) if t["ids"].get("sl") else {}
++                    if str(o.get("status", "")).upper() == "FILLED":
++                        ap = float(o.get("avgPrice") or 0)
++                        exit_px, how = (ap if ap > 0 else t["sl_live"]), "stop ejecutado"
++                except BingXError:
++                    pass
++                self.bx.cancel_all(sym)
++                self._close(sym, t, exit_px, how)
++            except Exception as e:  # noqa
++                log.exception("monitor %s: %s", sym, e)
++
++    @staticmethod
++    def _exit_kind(t, exit_px, how):
++        if "tiempo" in how:
++            return "tiempo"
++        if "emergencia" in how:
++            return "emergencia"
++        gap = (t["dir"] == 1 and exit_px < t["stop"]) or (t["dir"] == -1 and exit_px > t["stop"])
++        if gap:
++            return "hueco"
++        return "stop_inicial" if t["stop"] == t["stop0"] else "trailing"
+ 
+     # ---------- cierre y estadisticas ----------
+     def _close(self, sym, t, exit_px, how):
+         gross = result_r(t, exit_px)
+         net = gross - cost_r(t["entry"], t["stop0"], config.FEE_PCT, config.SLIP_PCT)
++        kind = self._exit_kind(t, exit_px, how)
+         rec = dict(symbol=sym, tf=t["tf"], dir=t["dir"], entry=t["entry"], exit=exit_px, r_gross=round(gross, 3),
+-                   r_net=round(net, 3), bars=t["bars"], paper=t["paper"], closed=int(time.time()))
++                   r_net=round(net, 3), bars=t["bars"], paper=t["paper"], closed=int(time.time()),
++                   kind=kind, mfe=round(t.get("mfe", 0.0), 3), mae=round(t.get("mae", 0.0), 3))
+         with self.lock:
+             self.state["trades"].pop(sym, None)
+             self.state.setdefault("last_exit_bar", {})[sym] = int(t.get("last_bar", 0))
+@@ -249,14 +519,18 @@
+             self.state["closed"] = self.state["closed"][-20000:]
+             self.save()
+         icon = "🏆" if net > 0.3 else "✅" if net > 0 else "❌"
+-        tg.send(f"{icon} <b>{sym}</b> {'LONG' if t['dir'] == 1 else 'SHORT'} · {t['tf']} cerrada ({how}{' · PAPEL' if t['paper'] else ''})\n"
+-                f"Entrada {_px(t['entry'])} → salida {_px(exit_px)} · {t['bars']} velas\n"
++        tg.send(f"{icon} <b>{sym}</b> {'LONG' if t['dir'] == 1 else 'SHORT'} · {t['tf']} cerrada ({_esc(how)}"
++                f"{' · PAPEL' if t['paper'] else ''}) · salida: {kind}\n"
++                f"Entrada {_px(t['entry'])} → salida {_px(exit_px)} · {t['bars']} velas · "
++                f"máximo a favor {rec['mfe']:+.2f}R\n"
+                 f"Resultado: <b>{net:+.2f}R</b> neto ({gross:+.2f}R bruto)\n\n{self.stats_text()}")
+ 
+     def stats_text(self):
+         cl = self.state["closed"]
++        errs = sum(1 for e in self.state["errors"] if e["t"] >= time.time() - 7 * 86400)
++        tail = f"\n⚙️ Errores operativos (7 días): {errs}" + ("  ⛔ FRENO OPERATIVO ACTIVO" if self.frozen() else "")
+         if not cl:
+-            return "📊 Sin operaciones cerradas todavía."
++            return "📊 Sin operaciones cerradas todavía." + tail
+         rs = [x["r_net"] for x in cl]
+         n = len(rs)
+         gp = sum(x for x in rs if x > 0)
+@@ -265,14 +539,15 @@
+         last = rs[-20:]
+         return (f"📊 Acumulado: {n} operaciones · win {100 * sum(1 for x in rs if x > 0) / n:.0f}% · "
+                 f"R neto medio {sum(rs) / n:+.2f} · total {sum(rs):+.1f}R · PF {pf}\n"
+-                f"Últimas {len(last)}: {sum(last):+.1f}R")
++                f"Últimas {len(last)}: {sum(last):+.1f}R" + tail)
+ 
+     def open_text(self):
+-        if not self.state["trades"]:
+-            return "Sin posiciones abiertas."
+         lines = []
+         for sym, t in self.state["trades"].items():
+             unreal = result_r(t, t.get("last_close", t["entry"]))
+             lines.append(f"{'▲' if t['dir'] == 1 else '▼'} <b>{sym}</b> {t['tf']}{' (papel)' if t['paper'] else ''} · "
+-                         f"entrada {_px(t['entry'])} · stop <code>{_px(t['stop'])}</code> · {unreal:+.2f}R · {t['bars']} velas")
+-        return "\n".join(lines)
++                         f"entrada {_px(t['entry'])} · stop <code>{_px(t['stop'])}</code> · {unreal:+.2f}R · "
++                         f"{t['bars']} velas" + (" · ⚠️ SIN STOP, cerrando" if t.get("needs_close") else ""))
++        for sym in sorted(self.orphans):
++            lines.append(f"⚠️ <b>{sym}</b>: posición de BingX no registrada por el bot")
++        return "\n".join(lines) if lines else "Sin posiciones abiertas."

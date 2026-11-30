@@ -42,6 +42,11 @@ class BingXError(Exception):
     pass
 
 
+class BingXAmbiguous(BingXError):
+    """Escritura sin respuesta valida: la orden PUDO ejecutarse. No se reenvia a ciegas."""
+    pass
+
+
 class BingX:
     def __init__(self):
         self.base = config.BINGX_BASE_URL
@@ -72,6 +77,9 @@ class BingX:
                 r = self.s.request(method, url, headers=headers, timeout=15)
                 j = r.json()
             except Exception as e:  # noqa
+                if method == "POST":
+                    # Una orden puede haber llegado a BingX aunque no haya respuesta: no se reenvia (duplicaria la orden).
+                    raise BingXAmbiguous(f"{path}: sin respuesta valida ({e})")
                 if attempt == retries - 1:
                     raise BingXError(f"red/JSON: {e}")
                 time.sleep(1.5 * (attempt + 1))
